@@ -1,7 +1,5 @@
 name: Annual source review
 on:
-  schedule:
-    - cron: '0 12 1 11 *'
   workflow_dispatch:
 permissions:
   issues: write

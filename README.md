@@ -1,36 +1,91 @@
-# Turistren — Tren de la Sabana (unofficial GTFS)
+name: Build and validate GTFS
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build_gtfs.py'
+      - 'requirements.txt'
+      - 'data/**'
+      - 'scripts/**'
+      - '.github/workflows/build-validate-release.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a release only after validation and verified OSM geometry'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: turistren-gtfs-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Build one-year schedule
+        run: python build_gtfs.py --start 2026-11-15 --end 2027-11-14
+      - name: Get pinned MobilityData validator v8.0.1
+        run: |
+          curl -fL --retry 3 -o validator.jar https://github.com/MobilityData/gtfs-validator/releases/download/v8.0.1/gtfs-validator-8.0.1-cli.jar
+          echo '19293ddd9b6f954f216d4f12054bd8a3232921751c4484339e339764a91000e2  validator.jar' | sha256sum -c -
+      - name: Run MobilityData GTFS Validator
+        run: java -jar validator.jar -i dist/turistren-gtfs.zip -o validation -c co
+      - name: Require no validator errors
+        run: python scripts/check_validation.py
+      - name: Archive GTFS + validation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turistren-build-and-validation
+          path: |
+            dist/turistren-gtfs.zip
+            validation/
+          if-no-files-found: warn
+      - name: Require static verified OSM shape before release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+        run: |
+          test -s data/rail_shape.geojson || { echo 'Publish blocked: verified static OSM rail geometry missing'; exit 1; }
+      - name: Publish validated release to stable tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="latest"
+          FILE="dist/turistren-gtfs.zip"
 
-Static GTFS for the Bogotá (Gran Estación) – Usaquén – Zipaquirá tourist train.
+> **This feed is now maintained in [gtfs-colombia-ferroviario](https://github.com/ColombiaTransit/gtfs-colombia-ferroviario/tree/main/feeds/bogota-turistren).** [Download the current turistren-gtfs.zip](https://github.com/ColombiaTransit/gtfs-colombia-ferroviario/releases/latest/download/turistren-gtfs.zip). Existing releases here remain available for previous consumers.
 
-## Sources and policy
-- Official schedule: https://turistren.com.co/planifica-tu-viaje/
-- Operating days: https://turistren.com.co/preguntas-frecuentes/ (Saturday, Sunday, Colombian public holidays).
-- Holidays: Python `holidays.country_holidays("CO")`, not a handwritten holiday list.
-- Timezone: America/Bogota.
-- Source checked: 2026-11-15. Timetable is a public *planning* schedule, not guaranteed operation on each date.
-- Validity window: 2026-11-15 through 2027-11-14, inclusive (one year). Revisit website annually, then renew dates.
-- Departures: Gran Estación 08:45, Usaquén 09:15, Zipaquirá arrival 10:45. Return: Zipaquirá 15:15, Usaquén arrival 16:45, Gran Estación arrival 17:15. The official itinerary only states Usaquén outbound departure 09:15 and inbound arrival 16:45. The feed uses these values in both arrival/departure fields rather than inventing dwell times.
-- Stop coordinates: Gran Estación uses the official Turistren Google Maps coordinates; Usaquén (OSM node 9439042609) and Zipaquirá (OSM node 761227000) use the one-time OSM station export.
-- Tren de la Navidad is a separate product and is **excluded**, as are charter trains and buses to Catedral de Sal.
-- The official website sells only return tickets; GTFS separately represents the outbound and inbound physical train trips.
+          # Repoint the stable release tag to the commit that passed validation.
+          # Use the GitHub API so no git force-push credential setup is required.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
 
-## Generate
-```bash
-python -m pip install -r requirements.txt
-python build_gtfs.py --start 2026-11-15 --end 2027-11-14
-```
-Output: `dist/turistren-gtfs.zip`.
-
-## Geometry
-Rail geometry must be extracted from OpenStreetMap **once**, verified and committed as `data/rail_shape.geojson` (LineString ordered Gran Estación -> Usaquén -> Zipaquirá). Both trips reuse the line with reverse ordering for the return. Do not connect arbitrary straight lines or download OSM at every GTFS generation. The static OSM-based geometry has been committed to `data/rail_shape.geojson`; verify the alignment and station proximity before the first release.
-
-## CI and releases
-`Build & validate GTFS` runs on push and manual dispatch. It downloads MobilityData GTFS Validator v8.0.1, archives JSON/HTML reports, and fails if ERROR notices or system errors are present. Only manual dispatch with `publish=true` can create or update the GitHub release, gated on validator success and existence of the committed OSM geometry. All releases reuse the **fixed tag `latest`** and **fixed asset name `turistren-gtfs.zip`**. The asset is replaced on every validated manual publication; the tag points to the newly validated commit.
-
-Stable consumer download URL (available after first publication):
-
-`https://github.com/ColombiaTransit/gtfs-bogota-turistren/releases/download/latest/turistren-gtfs.zip`
-
-Normal code pushes never publish automatically.
-
-`Annual source review` opens a GitHub issue on November 1 each year (no automatic website scraping or schedule changes). Review official times, operation days, special trips, and source status; only then extend the service horizon and publish a validated feed.
+          # Update the existing release and overwrite its asset, or create it
+          # when publishing for the first time. The download URL never changes.
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${FILE}" --clobber
+            gh release edit "${TAG}" --title "Turistren GTFS (latest)" \
+              --notes "Validated by MobilityData GTFS Validator v8.0.1. GTFS service window: 2026-11-15 to 2027-11-14." --latest
+          else
+            gh release create "${TAG}" "${FILE}" \
+              --title "Turistren GTFS (latest)" \
+              --notes "Validated by MobilityData GTFS Validator v8.0.1. GTFS service window: 2026-11-15 to 2027-11-14." --latest
+          fi
